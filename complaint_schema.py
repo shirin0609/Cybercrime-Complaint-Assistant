@@ -76,4 +76,9 @@ def build_complaint_payload(session: dict) -> dict:
             "fsm_state": session.get("state"),
             "completed_fields": list(session.get("completed_fields", [])),
         },
+        # -----------------------------
+        # 9.reference id
+        # -----------------------------
+
+        "reference_id": session["data"].get("reference_id"),
     }

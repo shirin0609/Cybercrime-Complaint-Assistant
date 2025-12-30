@@ -8,6 +8,13 @@ from category_rules import rule_based_category_inference
 from category_ai import ai_category_inference
 from complaint_schema import build_complaint_payload
 from validators import parse_date, parse_time
+from masking import masked_summary
+import uuid
+
+# Note:
+# Sessions are in-memory only.
+# No PII is persisted to disk.
+# Encryption-at-rest will be added once persistence is introduced.
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -44,10 +51,27 @@ def is_valid_incident_date(date_str: str) -> bool:
         return date <= today
     except ValueError:
         return False
+    
+def persist_complaint(payload: dict) -> None:
+    """
+    Persistence boundary.
+    Phase 1: NO-OP (prototype).
+    Phase 2: Encrypted DB / secure storage.
+    """
+    # Intentionally empty
+    pass
+
 
 def handle_message(session: dict, user_input: str) -> str:
 
+    
     session.setdefault("meta", {})
+    session.setdefault("data", {})
+
+    # 🔐 Generate Reference ID ONCE per complaint session
+    if "reference_id" not in session["data"]:
+        session["data"]["reference_id"] = f"CR-{uuid.uuid4().hex[:10].upper()}"
+
     previous_completed_fields = set(session.get("completed_fields", set()))
 
     if session["state"] == BotState.SUBMITTED:
@@ -455,26 +479,39 @@ def handle_message(session: dict, user_input: str) -> str:
             )
 
     if state == BotState.FINAL_CONFIRMATION:
+
+        # User CONFIRMS submission
         if user_input in ["yes", "y"]:
             if "final_complaint" not in session["data"]:
                 final_payload = build_complaint_payload(session)
                 session["data"]["final_complaint"] = final_payload
+
+                # 🔐 Persistence boundary (currently NO-OP)
+                persist_complaint(final_payload)
 
             session["data"]["status"] = "submitted"
             session["state"] = BotState.SUBMITTED
 
             return (
                 "Your complaint has been successfully submitted.\n"
-                "You will receive a reference number shortly."
+                f"Reference ID: {session['data']['reference_id']}"
             )
 
+        # User wants to EDIT
         if user_input in ["no", "n"]:
             session["state"] = BotState.ASK_CATEGORY
             return (
-                "No problem. I won't auto-suggest again.\n"
-                "Please select the category manually from the list."
+                "No problem. Please select the category again to make corrections."
             )
-    return "I'm processing your request. Please continue."
-        
+
+        # Default: just SHOW masked summary
+        return (
+            "Here is a summary of your complaint (sensitive details masked):\n\n"
+            f"{masked_summary(session['data'])}\n\n"
+            f"Reference ID: {session['data']['reference_id']}\n\n"
+            "Reply YES to submit or NO to make changes."
+        )
+
+   
 
     
