@@ -15,20 +15,52 @@ from fastapi import FastAPI
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+@app.get("/")
+def root():
+    return {
+        "status": "ok",
+        "service": "Cybercrime FSM Bot",
+        "docs": "/docs"
+    }
+
+'''class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         response: Response = await call_next(request)
+
+        path = request.url.path
+
+        # Allow Swagger UI assets
+        if path.startswith("/docs") or path.startswith("/openapi"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:;"
+            )
+        else:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; frame-ancestors 'none'"
+            )
 
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
         response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
 
         return response
+app.add_middleware(SecurityHeadersMiddleware)'''
 
-app.add_middleware(SecurityHeadersMiddleware)
+def public_session_view(session: dict) -> dict:
+    """
+    Return a SAFE, MASKED view of session data for API responses.
+    """
+    data = session.get("data", {})
+
+    return {
+        "reference_id": data.get("reference_id"),
+        "status": data.get("status"),
+        "summary": masked_summary(data) if data.get("status") != "submitted" else None
+    }
 
 
 # -------------------------
@@ -66,7 +98,7 @@ async def whatsapp_webhook(request: Request):
     reply_text = reply_text or "Sorry, something went wrong. Please try again."
 
     twilio_response = MessagingResponse()
-    twilio_response.message("TEST MESSAGE FROM SERVER")
+    twilio_response.message(reply_text)
 
     print("TWILIO RESPONSE XML:")
     print(str(twilio_response))
@@ -120,7 +152,7 @@ def chat(req: ChatRequest):
 
 
     return {
-        "reply": reply,
-        "state": session["state"],
-        "data": session["data"]
+    "reply": reply,
+    "state": session["state"],
+    "data": public_session_view(session)
     }
