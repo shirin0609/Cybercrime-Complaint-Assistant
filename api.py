@@ -3,6 +3,7 @@ load_dotenv()
 from fastapi import FastAPI, Request
 from pydantic import BaseModel
 from twilio.twiml.messaging_response import MessagingResponse
+from masking import masked_summary
 
 from engine import handle_message
 from states import BotState
@@ -14,6 +15,21 @@ app = FastAPI(title="Cybercrime FSM Bot")
 from fastapi import FastAPI
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
+
+def public_session_view(session: dict) -> dict:
+    data = session.get("data", {})
+    state = session.get("state")
+
+    response = {
+        "reference_id": data.get("reference_id"),
+        "status": data.get("status"),
+    }
+
+    # 🔐 Only expose masked summary at final confirmation
+    if state == BotState.FINAL_CONFIRMATION:
+        response["summary"] = masked_summary(data)
+
+    return response
 
 @app.get("/")
 def root():
