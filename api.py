@@ -66,18 +66,6 @@ def root():
         return response
 app.add_middleware(SecurityHeadersMiddleware)'''
 
-def public_session_view(session: dict) -> dict:
-    """
-    Return a SAFE, MASKED view of session data for API responses.
-    """
-    data = session.get("data", {})
-
-    return {
-        "reference_id": data.get("reference_id"),
-        "status": data.get("status"),
-        "summary": masked_summary(data) if data.get("status") != "submitted" else None
-    }
-
 
 # -------------------------
 # In-memory session store 

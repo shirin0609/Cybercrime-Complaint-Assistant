@@ -30,6 +30,16 @@ def mask_name(name: str) -> str:
 
 
 def masked_summary(data: dict) -> str:
+    auth_id = data.get("auth_id")
+    auth_type = data.get("auth_type")
+
+    if auth_type == "email" and auth_id:
+        masked_auth = mask_email(auth_id)
+    elif auth_type == "phone" and auth_id:
+        masked_auth = mask_phone(auth_id)
+    else:
+        masked_auth = None
+        
     sender = data.get("phishing_sender_email") or data.get("sender_email")
     masked_sender = mask_email(sender) if sender else "an unknown sender"
 
@@ -51,3 +61,5 @@ def masked_summary(data: dict) -> str:
     summary += "Sensitive details have been masked for security."
 
     return summary
+
+

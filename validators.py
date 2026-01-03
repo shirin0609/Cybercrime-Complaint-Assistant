@@ -2,6 +2,34 @@
 import re
 from datetime import datetime, timedelta
 
+def is_meaningful_input(text: str) -> bool:
+    text = text.strip().lower()
+
+    if len(text) < 2:
+        return False
+
+    # 1️⃣ Must contain at least one alphanumeric
+    if not re.search(r"[a-z0-9]", text):
+        return False
+
+    # 2️⃣ Reject excessive repetition (aaaaaa, qqqqq)
+    if re.fullmatch(r"(.)\1{4,}", text):
+        return False
+
+    # 3️⃣ Reject keyboard smash (low character diversity)
+    unique_chars = set(text)
+    if len(unique_chars) < max(3, len(text) // 6):
+        return False
+
+    # 4️⃣ Reject consonant-only long strings (asdfghjk)
+    if re.search(r"[a-z]", text):
+        vowels = set("aeiou")
+        if len(text) >= 6 and not any(v in text for v in vowels):
+            return False
+
+    return True
+
+
 def parse_email(text):
     match = re.search(r'[\w\.-]+@[\w\.-]+\.\w+', text)
     return match.group(0) if match else None
@@ -102,4 +130,29 @@ def parse_date(text: str):
             return None
 
     return None
+
+EMAIL_REGEX = re.compile(
+    r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
+)
+
+def is_valid_email(value: str) -> bool:
+    return bool(EMAIL_REGEX.match(value))
+
+
+def normalize_indian_phone(value: str) -> str | None:
+    """
+    Accepts:
+    - 10 digit numbers
+    - numbers with spaces/dashes
+    Returns:
+    - +91XXXXXXXXXX
+    - None if invalid
+    """
+    digits = re.sub(r"\D", "", value)
+
+    if len(digits) != 10:
+        return None
+
+    return f"+91{digits}"
+
 

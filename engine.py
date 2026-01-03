@@ -10,7 +10,9 @@ from complaint_schema import build_complaint_payload
 from validators import parse_date, parse_time
 from masking import masked_summary
 import uuid
-
+from validators import is_valid_email, normalize_indian_phone
+from validators import is_meaningful_input
+from datetime import timezone
 # Note:
 # Sessions are in-memory only.
 # No PII is persisted to disk.
@@ -18,6 +20,20 @@ import uuid
 
 from dotenv import load_dotenv
 load_dotenv()
+
+from datetime import datetime, timedelta
+from collections import defaultdict
+
+# 🔐 OTP rate limit config (top of file or near imports)
+MAX_OTP_PER_WINDOW = 3
+OTP_WINDOW_SECONDS = 60
+OTP_COOLDOWN_SECONDS = 60
+
+OTP_RATE_LIMIT_STORE = defaultdict(lambda: {
+    "timestamps": [],
+    "blocked_until": None
+})
+
 
 
 def inference_already_attempted(session: dict) -> bool:
@@ -46,8 +62,8 @@ def is_valid_incident_date(date_str: str) -> bool:
     Ensures it's a real date and not in the future.
     """
     try:
-        date = datetime.strptime(date_str, "%d/%m/%Y")
-        today = datetime.today()
+        date = datetime.strptime(date_str, "%d/%m/%Y").date()
+        today = datetime.now(timezone.utc).date()
         return date <= today
     except ValueError:
         return False
@@ -67,6 +83,9 @@ def handle_message(session: dict, user_input: str) -> str:
     
     session.setdefault("meta", {})
     session.setdefault("data", {})
+
+    if "state" not in session:
+        session["state"] = BotState.START
 
     # 🔐 Generate Reference ID ONCE per complaint session
     if "reference_id" not in session["data"]:
@@ -90,11 +109,35 @@ def handle_message(session: dict, user_input: str) -> str:
 
     normalized_text, detected_lang = normalize_text(user_input)
 
+    state = session["state"]
+
+    # 🚫 State-aware input sanitization
+    NON_HEURISTIC_STATES = {
+    BotState.START,                 
+    BotState.ASK_WOMEN_CHILDREN, 
+    BotState.ASK_OTP_VERIFICATION,
+    BotState.ASK_SUBCATEGORY,
+    BotState.ASK_INCIDENT_DATE,
+    BotState.ASK_CATEGORY_CONFIRMATION,
+    BotState.FINAL_CONFIRMATION,
+}
+
+    if state not in NON_HEURISTIC_STATES:
+        if not is_meaningful_input(normalized_text):
+            return (
+                "Invalid input detected.\n"
+                "Please enter a meaningful response using letters or numbers."
+            )
+
+
     # optional: store for analytics/debugging
     session["data"]["detected_language"] = detected_lang
 
-    extracted = extract_fields(normalized_text)
-    turn_extracted_fields = set(extracted.keys())
+    # ❌ Do NOT extract fields during authentication
+    if state == BotState.ASK_AUTHENTICATION_ID:
+        extracted = {}
+    else:
+        extracted = extract_fields(normalized_text)
 
     for field, value in extracted.items():
 
@@ -132,9 +175,6 @@ def handle_message(session: dict, user_input: str) -> str:
 
     state = session["state"]
     user_input = normalized_text.strip().lower()
-    if state == BotState.FINAL_CONFIRMATION and user_input not in ["yes", "no", "y", "n"]:
-        return "Please reply with Yes or No to confirm submission."
-
     
     if state == BotState.START:
         session["state"] = BotState.ASK_WOMEN_CHILDREN
@@ -149,7 +189,7 @@ def handle_message(session: dict, user_input: str) -> str:
             session["state"] = BotState.ASK_FIRST_TIME_USER
             return "Is this your first time reporting on the cybercrime portal? (Yes / No)"
         else:
-            return "Please reply with Yes or No"
+            return "Invalid input. Please reply with Yes or No"
 
     if state == BotState.ASK_REPORTING_MODE:
         if user_input == "anonymous":
@@ -180,21 +220,97 @@ def handle_message(session: dict, user_input: str) -> str:
             return "Name seems too short. Please enter your full name"
         session["data"]["name"] = user_input.strip()
         session["state"] = BotState.ASK_AUTHENTICATION_ID
-        return "Please enter your registered mobile number or email ID"
+        return "Please enter your registered mobile number (indian number) or email ID"
 
     if state == BotState.ASK_AUTHENTICATION_ID:
-        if len(user_input.strip()) < 5:
-            return "Please enter a valid mobile number or email ID"
-        session["data"]["auth_id"] = user_input.strip()
+        now = datetime.now(timezone.utc)
+        value = user_input.strip().lower()
+
+        # Resolve identity first
+        identity = None
+        auth_type = None
+
+        if is_valid_email(value):
+            identity = value
+            auth_type = "email"
+        else:
+            normalized_phone = normalize_indian_phone(value)
+            if normalized_phone:
+                identity = normalized_phone
+                auth_type = "phone"
+
+        if not identity:
+            return (
+                "Please enter a valid Indian mobile number (10 digits) "
+                "or a valid email address."
+            )
+
+        # 🔐 RATE LIMIT BY IDENTITY
+        bucket = OTP_RATE_LIMIT_STORE[identity]
+
+        # Remove expired timestamps
+        bucket["timestamps"] = [
+            t for t in bucket["timestamps"]
+            if now - t < timedelta(seconds=OTP_WINDOW_SECONDS)
+        ]
+
+        # Check cooldown
+        if bucket["blocked_until"] and now < bucket["blocked_until"]:
+            remaining = int((bucket["blocked_until"] - now).total_seconds())
+            return (
+                f"Too many OTP requests.\n"
+                f"Please wait {remaining} seconds before trying again."
+            )
+
+        # Enforce limit
+        if len(bucket["timestamps"]) >= MAX_OTP_PER_WINDOW:
+            bucket["blocked_until"] = now + timedelta(seconds=OTP_COOLDOWN_SECONDS)
+            return (
+                "Too many OTP requests.\n"
+                "Please wait 1 minute before requesting another OTP."
+            )
+
+        # ✅ Allow OTP
+        bucket["timestamps"].append(now)
+
+        session["data"]["auth_id"] = identity
+        session["data"]["auth_type"] = auth_type
         session["state"] = BotState.ASK_OTP_VERIFICATION
-        return "Enter the OTP sent to your mobile/email (use 123456 for demo)"
+
+        return f"Enter the OTP sent to your {auth_type} (use 123456 for demo)"
+
+
 
     if state == BotState.ASK_OTP_VERIFICATION:
+        session["meta"].setdefault("otp_attempts", 0)
+
+        # ✅ Correct OTP
         if user_input == "123456":
-            session["state"] = BotState.ASK_CATEGORY  # Phase 1 starts
+            session["meta"].pop("otp_attempts", None)
+            session["state"] = BotState.ASK_CATEGORY
             return "OTP verified. Please select the category of the complaint"
-        else:
-            return "Invalid OTP. Please try again"
+
+        # ❌ Incorrect OTP
+        session["meta"]["otp_attempts"] += 1
+
+        if session["meta"]["otp_attempts"] >= 3:
+            # 🔐 HARD RESET
+            session.clear()
+            session["state"] = BotState.ASK_WOMEN_CHILDREN
+            session["data"] = {}
+            session["meta"] = {}
+
+            return (
+                "Too many incorrect OTP attempts.\n"
+                "For security reasons, the session has been reset.\n\n"
+                "Is this complaint related to Women or Children? (Yes / No)"
+            )
+
+        return (
+            f"Invalid OTP. Please try again. "
+            f"({3 - session['meta']['otp_attempts']} attempts remaining)"
+        )
+
     # 4. Category
     if state == BotState.ASK_CATEGORY:
 
@@ -330,8 +446,42 @@ def handle_message(session: dict, user_input: str) -> str:
             )
 
         return "When did the incident occur? (DD/MM/YYYY)"
+    
+    # 6. Sub-category
+    if state == BotState.ASK_SUBCATEGORY:
 
-    # 6. Description
+        # Normalize input
+        choice = user_input.lower().strip()
+
+        # --- EMAIL PHISHING (FULLY IMPLEMENTED) ---
+        if choice in ["3", "e-mail phishing", "email phishing"]:
+            session["data"]["subcategory"] = "e-mail phishing"
+            session["state"] = BotState.ASK_INCIDENT_DATE
+            return "When did the incident occur? (DD/MM/YYYY)"
+
+
+        # --- OTHER SUBCATEGORIES ---
+        elif choice in [
+            "1", "cheating by impersonation",
+            "2", "cyber bullying", "stalking", "sexting",
+            "4", "fake profile", "impersonating profile",
+            "5", "impersonating email",
+            "6", "intimidating email",
+            "7", "online job fraud",
+            "8", "online matrimonial fraud",
+            "9", "profile hacking", "identity theft",
+            "10", "provocative speech"
+        ]:
+            session["data"]["subcategory"] = choice
+            return (
+                "This sub-category will be supported soon. "
+                "Please restart and choose 'E-mail Phishing' to continue in this prototype."
+            )
+
+        else:
+            return "Please select a valid sub-category option (1-10)."
+
+    # 7. Description
     if "description" not in session["completed_fields"]:
 
     # Ignore short confirmation replies
@@ -369,40 +519,6 @@ def handle_message(session: dict, user_input: str) -> str:
         session["state"] = BotState.ASK_PHISHING_SENDER_EMAIL
         return "Please enter the sender's email address used for phishing"
 
-    
-    # 7. Sub-category
-    if state == BotState.ASK_SUBCATEGORY:
-
-        # Normalize input
-        choice = user_input.lower().strip()
-
-        # --- EMAIL PHISHING (FULLY IMPLEMENTED) ---
-        if choice in ["3", "e-mail phishing", "email phishing"]:
-            session["data"]["subcategory"] = "e-mail phishing"
-            session["state"] = BotState.ASK_INCIDENT_DATE
-            return "When did the incident occur? (DD/MM/YYYY)"
-
-
-        # --- OTHER SUBCATEGORIES ---
-        elif choice in [
-            "1", "cheating by impersonation",
-            "2", "cyber bullying", "stalking", "sexting",
-            "4", "fake profile", "impersonating profile",
-            "5", "impersonating email",
-            "6", "intimidating email",
-            "7", "online job fraud",
-            "8", "online matrimonial fraud",
-            "9", "profile hacking", "identity theft",
-            "10", "provocative speech"
-        ]:
-            session["data"]["subcategory"] = choice
-            return (
-                "This sub-category will be supported soon. "
-                "Please restart and choose 'E-mail Phishing' to continue in this prototype."
-            )
-
-        else:
-            return "Please select a valid sub-category option (1-10)."
 
     if state == BotState.ASK_PHISHING_SENDER_EMAIL:
         # Ensure sender email is actually extracted
@@ -434,10 +550,18 @@ def handle_message(session: dict, user_input: str) -> str:
 
     
     if state == BotState.ASK_PHISHING_EVIDENCE:
-        if user_input in ["uploaded", "done", "yes"]:
+
+        VALID_EVIDENCE_COMMANDS = {"uploaded", "done", "yes", "no"}
+
+        if user_input not in VALID_EVIDENCE_COMMANDS:
+            return (
+                "Invalid response.\n"
+                "Please reply with 'uploaded' or 'done' once you have attached the evidence."
+            )
+
+        if user_input in {"uploaded", "done", "yes"}:
             session["data"]["evidence_provided"] = True
 
-            # 📎 Evidence metadata placeholder (for WhatsApp later)
             if "evidence" not in session["data"]:
                 session["data"]["evidence"] = {
                     "type": "chat_upload",
@@ -445,14 +569,13 @@ def handle_message(session: dict, user_input: str) -> str:
                     "status": "received"
                 }
 
-            # Generate summary ONLY ONCE
             if "complaint_summary" not in session["data"]:
-                #  Normalize all summary-relevant fields
                 if "sender_email" in session["fields"]:
                     session["data"]["sender_email"] = session["fields"]["sender_email"]
 
                 if "date" in session["data"]:
                     session["data"]["incident_date"] = session["data"]["date"]
+
                 raw_summary = generate_complaint_summary(session["data"])
 
                 try:
@@ -466,17 +589,13 @@ def handle_message(session: dict, user_input: str) -> str:
             session["state"] = BotState.FINAL_CONFIRMATION
 
             return (
-                "Here is a summary of your complaint:\n\n"
-                f"{session['data']['complaint_summary']}\n\n"
-                "Do you confirm that all the information is correct and "
-                "wish to submit this complaint? (Yes / No)"
-            )
+                    "Here is a summary of your complaint (sensitive details masked):\n\n"
+                    f"{masked_summary(session['data'])}\n\n"
+                    "Do you confirm that all the information is correct and "
+                    "wish to submit this complaint? (Yes / No)"
+                )
 
-        else:
-            return (
-                "Supporting evidence is mandatory for email phishing complaints. "
-                "Please upload the phishing email or screenshots and reply 'done' once ready."
-            )
+
 
     if state == BotState.FINAL_CONFIRMATION:
 
