@@ -1,5 +1,4 @@
 from states import BotState
-from datetime import datetime
 from fields import extract_fields
 from translator import normalize_text
 from summary import generate_complaint_summary
@@ -12,7 +11,14 @@ from masking import masked_summary
 import uuid
 from validators import is_valid_email, normalize_indian_phone
 from validators import is_meaningful_input
-from datetime import timezone
+from datetime import datetime, timezone, timedelta
+from collections import deque
+import hashlib
+import json
+import hmac
+import secrets
+from security_utils import hash_identity
+
 # Note:
 # Sessions are in-memory only.
 # No PII is persisted to disk.
@@ -20,11 +26,10 @@ from datetime import timezone
 
 from dotenv import load_dotenv
 load_dotenv()
+SECURITY_EVENTS = deque(maxlen=10_000)
 
-from datetime import datetime, timedelta
 from collections import defaultdict
-
-# 🔐 OTP rate limit config (top of file or near imports)
+# 🔐 OTP rate limit config 
 MAX_OTP_PER_WINDOW = 3
 OTP_WINDOW_SECONDS = 60
 OTP_COOLDOWN_SECONDS = 60
@@ -33,8 +38,6 @@ OTP_RATE_LIMIT_STORE = defaultdict(lambda: {
     "timestamps": [],
     "blocked_until": None
 })
-
-
 
 def inference_already_attempted(session: dict) -> bool:
     return session["data"].get("category_inference_attempted", False)
@@ -67,7 +70,42 @@ def is_valid_incident_date(date_str: str) -> bool:
         return date <= today
     except ValueError:
         return False
-    
+
+def log_security_event(event: str, session: dict | None = None, details: dict | None = None):
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "event": event,
+        "severity": "HIGH" if event in {
+            "otp_bruteforce_reset",
+            "invalid_webhook_signature",
+            "replay_detected",
+            "session_expired"
+        } else "MEDIUM",
+        "source": "whatsapp-complaint-bot",
+        "correlation_id": session.get("data", {}).get("reference_id") if session else None,
+        "actor": {
+            "channel": "whatsapp",
+            "phone_hash": hash_identity(
+                session["data"]["auth_id"]
+            ) if session and "auth_id" in session["data"] else None
+        },
+        "context": {
+            "state": str(session.get("state")) if session else None
+        },
+        "details": details or {}
+    }
+
+    SECURITY_EVENTS.append(record)
+
+
+    try:
+        with open("security.log", "a") as f:
+            f.write(json.dumps(record) + "\n")
+    except Exception:
+        pass
+
+
+
 def persist_complaint(payload: dict) -> None:
     """
     Persistence boundary.
@@ -83,6 +121,28 @@ def handle_message(session: dict, user_input: str) -> str:
     
     session.setdefault("meta", {})
     session.setdefault("data", {})
+
+    now = datetime.now(timezone.utc)
+    SESSION_TIMEOUT = timedelta(minutes=15)
+
+    last_active = session.get("meta", {}).get("last_active")
+    if last_active and now - last_active > SESSION_TIMEOUT:
+        log_security_event("session_expired")
+        session.clear()
+        session["state"] = BotState.START
+        session["data"] = {}
+        session["meta"] = {}
+        return (
+            "Your session expired due to inactivity.\n"
+            "Let’s start again.\n\n"
+            "Is this complaint related to Women or Children? (Yes / No)"
+        )
+
+    # update activity AFTER validation
+    session.setdefault("meta", {})
+    session["meta"]["last_active"] = now
+
+
 
     if "state" not in session:
         session["state"] = BotState.START
@@ -110,6 +170,17 @@ def handle_message(session: dict, user_input: str) -> str:
     normalized_text, detected_lang = normalize_text(user_input)
 
     state = session["state"]
+    if state not in BotState.__members__.values():
+        log_security_event(
+            "invalid_state_detected",
+            {"state": str(state)}
+        )
+        session.clear()
+        session["state"] = BotState.START
+        session["data"] = {}
+        session["meta"] = {}
+        return "Session error detected. Restarting safely."
+
 
     # 🚫 State-aware input sanitization
     NON_HEURISTIC_STATES = {
@@ -124,10 +195,17 @@ def handle_message(session: dict, user_input: str) -> str:
 
     if state not in NON_HEURISTIC_STATES:
         if not is_meaningful_input(normalized_text):
+            log_security_event(
+                "invalid_input_rejected",
+                {
+                    "state": state
+                }
+            )
             return (
                 "Invalid input detected.\n"
                 "Please enter a meaningful response using letters or numbers."
             )
+
 
 
     # optional: store for analytics/debugging
@@ -261,14 +339,27 @@ def handle_message(session: dict, user_input: str) -> str:
                 f"Too many OTP requests.\n"
                 f"Please wait {remaining} seconds before trying again."
             )
+        if bucket["blocked_until"] and now >= bucket["blocked_until"]:
+            bucket["blocked_until"] = None
+            bucket["timestamps"].clear()
 
         # Enforce limit
         if len(bucket["timestamps"]) >= MAX_OTP_PER_WINDOW:
             bucket["blocked_until"] = now + timedelta(seconds=OTP_COOLDOWN_SECONDS)
+
+            log_security_event(
+                "otp_rate_limited",
+                {
+                    "auth_type": auth_type,
+                    "identity_hash": hashlib.sha256(identity.encode()).hexdigest()
+                }
+            )
+
             return (
                 "Too many OTP requests.\n"
                 "Please wait 1 minute before requesting another OTP."
             )
+
 
         # ✅ Allow OTP
         bucket["timestamps"].append(now)
@@ -294,6 +385,13 @@ def handle_message(session: dict, user_input: str) -> str:
         session["meta"]["otp_attempts"] += 1
 
         if session["meta"]["otp_attempts"] >= 3:
+            log_security_event(
+                "otp_bruteforce_reset",
+                {
+                    "attempts": session["meta"]["otp_attempts"]
+                }
+            )
+            log_security_event("session_expired")
             # 🔐 HARD RESET
             session.clear()
             session["state"] = BotState.ASK_WOMEN_CHILDREN

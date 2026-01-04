@@ -15,6 +15,83 @@ app = FastAPI(title="Cybercrime FSM Bot")
 from fastapi import FastAPI
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
+import datetime
+from collections import defaultdict
+from engine import log_security_event
+import hmac
+import hashlib
+import time
+
+
+from twilio.request_validator import RequestValidator
+import os
+
+#/chat requires HMAC
+
+#/whatsapp uses Twilio signature instead
+
+REQUEST_LOG = defaultdict(list)
+
+class IPRateLimitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        ip = request.client.host if request.client else "unknown"
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        path = request.url.path
+        if path == "/chat":
+            limit = 30
+        elif path == "/whatsapp":
+            limit = 10
+        else:
+            limit = 60
+
+        window = datetime.timedelta(seconds=60)
+
+        REQUEST_LOG[ip] = [t for t in REQUEST_LOG[ip] if now - t < window]
+
+        if len(REQUEST_LOG[ip]) >= limit:
+            log_security_event(
+                "ip_rate_limited",
+                {
+                    "ip": ip,
+                    "path": request.url.path
+                }
+            )
+
+            return Response(
+                content="Too many requests",
+                status_code=429
+            )
+
+
+        REQUEST_LOG[ip].append(now)
+        return await call_next(request)
+
+app.add_middleware(IPRateLimitMiddleware)
+twilio_validator = RequestValidator(os.getenv("TWILIO_AUTH_TOKEN"))
+
+HMAC_SECRET = os.getenv("HMAC_SECRET")
+
+def verify_hmac(request: Request, body: bytes):
+    signature = request.headers.get("X-Signature")
+    timestamp = request.headers.get("X-Timestamp")
+
+    if not signature or not timestamp:
+        return False
+
+    # replay protection (±60s)
+    if abs(time.time() - float(timestamp)) > 60:
+        return False
+
+    payload = timestamp.encode() + body
+    expected = hmac.new(
+        HMAC_SECRET.encode(),
+        payload,
+        hashlib.sha256
+    ).hexdigest()
+
+    return hmac.compare_digest(signature, expected)
+
 
 def public_session_view(session: dict) -> dict:
     data = session.get("data", {})
@@ -41,22 +118,7 @@ def root():
 
 '''class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        response: Response = await call_next(request)
-
-        path = request.url.path
-
-        # Allow Swagger UI assets
-        if path.startswith("/docs") or path.startswith("/openapi"):
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; "
-                "script-src 'self' 'unsafe-inline'; "
-                "style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data:;"
-            )
-        else:
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'none'; frame-ancestors 'none'"
-            )
+        response = await call_next(request)
 
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -64,54 +126,73 @@ def root():
         response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
 
         return response
+
 app.add_middleware(SecurityHeadersMiddleware)'''
 
 
 # -------------------------
 # In-memory session store 
 # -------------------------
+# -------------------------
+# In-memory stores
+# -------------------------
 sessions = {}
-
+PROCESSED_MESSAGE_IDS = set()  # TODO: move to Redis later
 
 
 @app.post("/whatsapp")
 async def whatsapp_webhook(request: Request):
     form = await request.form()
 
+    # 1️⃣ Verify Twilio signature FIRST
+    signature = request.headers.get("X-Twilio-Signature", "")
+    url = str(request.url)
+
+    if not twilio_validator.validate(url, dict(form), signature):
+        log_security_event("invalid_webhook_signature")
+        return Response(status_code=403, content="Invalid Twilio signature")
+
+    # 2️⃣ Idempotency (Twilio retry protection)
+    message_id = form.get("MessageSid")
+
+    if message_id in PROCESSED_MESSAGE_IDS:
+        log_security_event("replay_detected")
+        return Response(status_code=200)
+
+    PROCESSED_MESSAGE_IDS.add(message_id)
+
+    # 3️⃣ Extract message + identity
     incoming_msg = form.get("Body", "").strip()
-    from_number = form.get("From")
+    from_number = form.get("From", "").replace("whatsapp:", "")
 
-    print("WEBHOOK HIT")
-    print("FROM:", from_number)
-    print("MSG:", incoming_msg)
-
+    # 4️⃣ Load or create session
     if from_number not in sessions:
         sessions[from_number] = {
             "state": BotState.START,
-            "data": {}
+            "data": {},
+            "meta": {}
         }
 
     session = sessions[from_number]
 
+    # 5️⃣ Run engine
     try:
         reply_text = handle_message(session, incoming_msg)
     except Exception as e:
-        print("ENGINE ERROR:", repr(e))
+        log_security_event("engine_exception", details={"error": repr(e)})
         reply_text = "Internal error. Please try again."
 
     reply_text = reply_text or "Sorry, something went wrong. Please try again."
 
+    # 6️⃣ Respond to Twilio
     twilio_response = MessagingResponse()
     twilio_response.message(reply_text)
 
-    print("TWILIO RESPONSE XML:")
-    print(str(twilio_response))
-
-    from fastapi.responses import Response
     return Response(
         content=str(twilio_response),
         media_type="application/xml"
     )
+
 
 
 # -------------------------
@@ -135,7 +216,19 @@ class ChatResponse(BaseModel):
 # Chat endpoint
 # -------------------------
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
+async def chat(req: ChatRequest, request: Request):
+    body = await request.body()
+
+    if not verify_hmac(request, body):
+            log_security_event(
+                "invalid_hmac_signature",
+                {
+                    "ip": request.client.host
+                }
+            )
+            return Response(status_code=403, content="Invalid signature")
+
+ 
     user_id = req.user_id
     message = req.message
 
@@ -143,8 +236,10 @@ def chat(req: ChatRequest):
     if user_id not in sessions:
         sessions[user_id] = {
             "state": BotState.START,
-            "data": {}
+            "data": {},
+            "meta": {}
         }
+
 
     session = sessions[user_id]
 
