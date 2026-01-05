@@ -675,50 +675,54 @@ def handle_message(session: dict, user_input: str) -> str:
     
     if state == BotState.ASK_PHISHING_EVIDENCE:
 
-        VALID_EVIDENCE_COMMANDS = {"uploaded", "done", "yes", "no"}
-
-        if user_input not in VALID_EVIDENCE_COMMANDS:
+    # User explicitly says they HAVE evidence
+        if user_input in ["yes", "y"]:
+            session["data"]["evidence_expected"] = True
+            session["data"].setdefault("evidence", {
+                "status": "pending",
+                "files": []
+            })
             return (
-                "Invalid response.\n"
-                "Please reply with 'uploaded' or 'done' once you have attached the evidence."
+                "Please upload the phishing email or screenshots now.\n"
+                "You can send multiple images or PDFs.\n"
+                "Reply 'done' once finished."
             )
 
-        if user_input in {"uploaded", "done", "yes"}:
-            session["data"]["evidence_provided"] = True
+        # User explicitly says they do NOT have evidence
+        if user_input in ["no", "n", "done", "uploaded", "sent"]:
+            session["data"]["evidence_expected"] = False
 
-            if "evidence" not in session["data"]:
-                session["data"]["evidence"] = {
-                    "type": "chat_upload",
-                    "files": [],
-                    "status": "received"
-                }
+        # If evidence is expected but not yet uploaded → BLOCK
+        if session["data"].get("evidence_expected") and not session["data"].get("evidence", {}).get("files"):
+            return "Please upload the evidence to continue."
 
-            if "complaint_summary" not in session["data"]:
-                if "sender_email" in session["fields"]:
-                    session["data"]["sender_email"] = session["fields"]["sender_email"]
+        # ⬇️ KEEP YOUR SUMMARY LOGIC EXACTLY AS IS ⬇️
+        if "complaint_summary" not in session["data"]:
+            if "sender_email" in session["fields"]:
+                session["data"]["sender_email"] = session["fields"]["sender_email"]
 
-                if "date" in session["data"]:
-                    session["data"]["incident_date"] = session["data"]["date"]
+            if "date" in session["data"]:
+                session["data"]["incident_date"] = session["data"]["date"]
 
-                raw_summary = generate_complaint_summary(session["data"])
+            raw_summary = generate_complaint_summary(session["data"])
 
-                try:
-                    enhanced_summary = enhance_summary(raw_summary)
-                except Exception:
-                    enhanced_summary = raw_summary
+            try:
+                enhanced_summary = enhance_summary(raw_summary)
+            except Exception:
+                enhanced_summary = raw_summary
 
-                session["data"]["raw_summary"] = raw_summary
-                session["data"]["complaint_summary"] = enhanced_summary
+            session["data"]["raw_summary"] = raw_summary
+            session["data"]["complaint_summary"] = enhanced_summary
 
-            session["state"] = BotState.FINAL_CONFIRMATION
+        session["state"] = BotState.FINAL_CONFIRMATION
+        return (
+            "Here is a summary of your complaint (sensitive details masked):\n\n"
+            f"{masked_summary(session['data'])}\n\n"
+            "Do you confirm that all the information is correct and "
+            "wish to submit this complaint? (Yes / No)"
+        )
 
-            return (
-                    "Here is a summary of your complaint (sensitive details masked):\n\n"
-                    f"{masked_summary(session['data'])}\n\n"
-                    "Do you confirm that all the information is correct and "
-                    "wish to submit this complaint? (Yes / No)"
-                )
-
+    session["data"].pop("evidence_expected", None)
 
 
     if state == BotState.FINAL_CONFIRMATION:

@@ -59,7 +59,13 @@ def build_complaint_payload(session: dict) -> dict:
         # -----------------------------
         # 6. EVIDENCE
         # -----------------------------
-        "evidence": data.get("media", []),  # list of media objects
+        "evidence": data.get(
+            "evidence",
+            {
+                "status": "none",
+                "files": []
+            }
+        ),
 
         # -----------------------------
         # 7. COMPLAINT SUMMARY

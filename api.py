@@ -4,6 +4,8 @@ from fastapi import FastAPI, Request
 from pydantic import BaseModel
 from twilio.twiml.messaging_response import MessagingResponse
 from masking import masked_summary
+from evidence_utils import download_and_validate_media
+
 
 from engine import handle_message
 from states import BotState
@@ -176,7 +178,40 @@ async def whatsapp_webhook(request: Request):
 
     session = sessions[from_number]
 
-    # 5️⃣ Run engine
+    # 5️⃣ Prepare Twilio auth (AFTER validation, AFTER session)
+    twilio_auth = (
+        os.getenv("TWILIO_ACCOUNT_SID"),
+        os.getenv("TWILIO_AUTH_TOKEN")
+    )
+
+    # 6️⃣ Evidence handling (Phase 2A)
+    num_media = int(form.get("NumMedia", 0))
+
+    if num_media > 0:
+        session["data"].setdefault("evidence", {
+            "status": "received",
+            "files": []
+        })
+
+        for i in range(num_media):
+            media_url = form.get(f"MediaUrl{i}")
+            media_type = form.get(f"MediaContentType{i}")
+
+            try:
+                metadata = download_and_validate_media(
+                    media_url,
+                    media_type,
+                    auth=twilio_auth
+                )
+                session["data"]["evidence"]["files"].append(metadata)
+
+            except Exception as e:
+                return Response(
+                    content=f"Evidence upload failed: {str(e)}",
+                    status_code=400
+                )
+
+    # 7️⃣ Run FSM engine
     try:
         reply_text = handle_message(session, incoming_msg)
     except Exception as e:
@@ -185,7 +220,7 @@ async def whatsapp_webhook(request: Request):
 
     reply_text = reply_text or "Sorry, something went wrong. Please try again."
 
-    # 6️⃣ Respond to Twilio
+    # 8️⃣ Respond to Twilio
     twilio_response = MessagingResponse()
     twilio_response.message(reply_text)
 
@@ -193,8 +228,6 @@ async def whatsapp_webhook(request: Request):
         content=str(twilio_response),
         media_type="application/xml"
     )
-
-
 
 # -------------------------
 # Request schema
