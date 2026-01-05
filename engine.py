@@ -19,6 +19,14 @@ import hmac
 import secrets
 from security_utils import hash_identity
 
+# ==============================
+# Phase 1: Secure Complaint Intake FSM
+# - In-memory sessions
+# - Deterministic state machine
+# - Mock OTP
+# - Security event logging
+# ==============================
+
 # Note:
 # Sessions are in-memory only.
 # No PII is persisted to disk.
@@ -190,8 +198,10 @@ def handle_message(session: dict, user_input: str) -> str:
     # 🚫 State-aware input sanitization
     NON_HEURISTIC_STATES = {
     BotState.START,                 
-    BotState.ASK_WOMEN_CHILDREN, 
+    BotState.ASK_WOMEN_CHILDREN,
+    BotState.ASK_FIRST_TIME_USER, 
     BotState.ASK_OTP_VERIFICATION,
+    BotState.ASK_CATEGORY, 
     BotState.ASK_SUBCATEGORY,
     BotState.ASK_INCIDENT_DATE,
     BotState.ASK_CATEGORY_CONFIRMATION,
