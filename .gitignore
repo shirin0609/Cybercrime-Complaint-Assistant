@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.pyo
 
+
 # Virtual environment
 .venv/
 venv/
@@ -12,3 +13,6 @@ venv/
 
 # OS junk
 .DS_Store
+
+#security log
+security.log

@@ -71,7 +71,14 @@ def is_valid_incident_date(date_str: str) -> bool:
     except ValueError:
         return False
 
-def log_security_event(event: str, session: dict | None = None, details: dict | None = None):
+def log_security_event(
+    event: str,
+    session: dict | None = None,
+    details: dict | None = None
+):
+    data = session.get("data", {}) if session else {}
+    state = session.get("state") if session else None
+
     record = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "event": event,
@@ -82,21 +89,19 @@ def log_security_event(event: str, session: dict | None = None, details: dict | 
             "session_expired"
         } else "MEDIUM",
         "source": "whatsapp-complaint-bot",
-        "correlation_id": session.get("data", {}).get("reference_id") if session else None,
+        "correlation_id": data.get("reference_id"),
         "actor": {
             "channel": "whatsapp",
-            "phone_hash": hash_identity(
-                session["data"]["auth_id"]
-            ) if session and "auth_id" in session["data"] else None
+            "phone_hash": hash_identity(data.get("auth_id"))
+            if data.get("auth_id") else None
         },
         "context": {
-            "state": str(session.get("state")) if session else None
+            "state": str(state) if state else None
         },
         "details": details or {}
     }
 
     SECURITY_EVENTS.append(record)
-
 
     try:
         with open("security.log", "a") as f:
@@ -273,7 +278,14 @@ def handle_message(session: dict, user_input: str) -> str:
         if user_input == "anonymous":
             session["data"]["reporting_mode"] = "anonymous"
             session["state"] = BotState.ASK_CATEGORY  # Phase 1 starts
-            return "Please select the category of the complaint"
+            return (
+                    "Please select the category of the complaint:\n\n"
+                    "1️⃣ Online & Social Media Related Cybercrime ✅ (supported)\n"
+                    "2️⃣ Online Financial Fraud (coming soon)\n"
+                    "3️⃣ Identity Theft / Impersonation (coming soon)\n"
+                    "4️⃣ Cyberbullying / Harassment (coming soon)\n\n"
+                    "Reply with 1 to continue."
+                )
         elif user_input == "track":
             session["data"]["reporting_mode"] = "track"
             session["state"] = BotState.ASK_FIRST_TIME_USER
@@ -379,7 +391,14 @@ def handle_message(session: dict, user_input: str) -> str:
         if user_input == "123456":
             session["meta"].pop("otp_attempts", None)
             session["state"] = BotState.ASK_CATEGORY
-            return "OTP verified. Please select the category of the complaint"
+            return (
+                    "OTP verified. Please select the category of the complaint:\n\n"
+                    "1️⃣ Online & Social Media Related Cybercrime ✅ (supported)\n"
+                    "2️⃣ Online Financial Fraud (coming soon)\n"
+                    "3️⃣ Identity Theft / Impersonation (coming soon)\n"
+                    "4️⃣ Cyberbullying / Harassment (coming soon)\n\n"
+                    "Reply with 1 to continue."
+                )
 
         # ❌ Incorrect OTP
         session["meta"]["otp_attempts"] += 1
@@ -418,14 +437,8 @@ def handle_message(session: dict, user_input: str) -> str:
             session["state"] = BotState.CATEGORY_INFERENCE
             return "Please briefly describe what happened so I can help choose the category."
 
-        # 2️ Normal category flow continues
-        session["data"]["category"] = user_input
-
-
-        if user_input.lower() in [
-            "online and social media",
-            "online and social media related crime"
-        ]:
+        if user_input in ["1", "online", "online and social media", "online & social media"]:
+            session["data"]["category"] = "online_and_social_media"
             session["state"] = BotState.ASK_SUBCATEGORY
             return (
                 "Select the sub-category of complaint:\n"
@@ -441,8 +454,11 @@ def handle_message(session: dict, user_input: str) -> str:
                 "10. Provocative Speech for unlawful acts"
             )
 
-        # Other categories can be handled later
-        return "This category is not yet supported in the prototype."
+        # ❌ Everything else blocked cleanly
+        return (
+            "This category is not yet supported in the prototype.\n"
+            "Please reply with 1 for Online & Social Media related complaints."
+        )
     
    
     # --------------------------------------------------

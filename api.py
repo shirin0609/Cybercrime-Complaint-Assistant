@@ -25,6 +25,7 @@ import time
 
 from twilio.request_validator import RequestValidator
 import os
+ENV = os.getenv("ENV", "prod")
 
 #/chat requires HMAC
 
@@ -219,14 +220,16 @@ class ChatResponse(BaseModel):
 async def chat(req: ChatRequest, request: Request):
     body = await request.body()
 
-    if not verify_hmac(request, body):
+    # 🔐 Enforce HMAC ONLY outside dev
+    if ENV != "dev":
+        if not verify_hmac(request, body):
             log_security_event(
                 "invalid_hmac_signature",
-                {
-                    "ip": request.client.host
-                }
+                details={"ip": request.client.host},
+                session=None
             )
             return Response(status_code=403, content="Invalid signature")
+
 
  
     user_id = req.user_id
