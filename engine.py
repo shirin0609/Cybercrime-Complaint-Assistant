@@ -84,6 +84,10 @@ def log_security_event(
     session: dict | None = None,
     details: dict | None = None
 ):
+    # IMPORTANT:
+    # Never log evidence filenames, sizes, or raw metadata
+    # Only log truncated hashes if needed
+
     data = session.get("data", {}) if session else {}
     state = session.get("state") if session else None
 
@@ -205,6 +209,7 @@ def handle_message(session: dict, user_input: str) -> str:
     BotState.ASK_SUBCATEGORY,
     BotState.ASK_INCIDENT_DATE,
     BotState.ASK_CATEGORY_CONFIRMATION,
+    BotState.ASK_EVIDENCE_UPLOAD,
     BotState.FINAL_CONFIRMATION,
 }
 
@@ -290,10 +295,10 @@ def handle_message(session: dict, user_input: str) -> str:
             session["state"] = BotState.ASK_CATEGORY  # Phase 1 starts
             return (
                     "Please select the category of the complaint:\n\n"
-                    "1️⃣ Online & Social Media Related Cybercrime ✅ (supported)\n"
-                    "2️⃣ Online Financial Fraud (coming soon)\n"
-                    "3️⃣ Identity Theft / Impersonation (coming soon)\n"
-                    "4️⃣ Cyberbullying / Harassment (coming soon)\n\n"
+                    "1️. Online & Social Media Related Cybercrime -> (supported)\n"
+                    "2️. Online Financial Fraud (coming soon)\n"
+                    "3️. Identity Theft / Impersonation (coming soon)\n"
+                    "4️. Cyberbullying / Harassment (coming soon)\n\n"
                     "Reply with 1 to continue."
                 )
         elif user_input == "track":
@@ -383,7 +388,7 @@ def handle_message(session: dict, user_input: str) -> str:
             )
 
 
-        # ✅ Allow OTP
+        #  Allow OTP
         bucket["timestamps"].append(now)
 
         session["data"]["auth_id"] = identity
@@ -397,16 +402,16 @@ def handle_message(session: dict, user_input: str) -> str:
     if state == BotState.ASK_OTP_VERIFICATION:
         session["meta"].setdefault("otp_attempts", 0)
 
-        # ✅ Correct OTP
+        #  Correct OTP
         if user_input == "123456":
             session["meta"].pop("otp_attempts", None)
             session["state"] = BotState.ASK_CATEGORY
             return (
                     "OTP verified. Please select the category of the complaint:\n\n"
-                    "1️⃣ Online & Social Media Related Cybercrime ✅ (supported)\n"
-                    "2️⃣ Online Financial Fraud (coming soon)\n"
-                    "3️⃣ Identity Theft / Impersonation (coming soon)\n"
-                    "4️⃣ Cyberbullying / Harassment (coming soon)\n\n"
+                    "1️. Online & Social Media Related Cybercrime -> (supported)\n"
+                    "2️. Online Financial Fraud (coming soon)\n"
+                    "3️. Identity Theft / Impersonation (coming soon)\n"
+                    "4️. Cyberbullying / Harassment (coming soon)\n\n"
                     "Reply with 1 to continue."
                 )
 
@@ -674,55 +679,68 @@ def handle_message(session: dict, user_input: str) -> str:
 
     
     if state == BotState.ASK_PHISHING_EVIDENCE:
-
-    # User explicitly says they HAVE evidence
         if user_input in ["yes", "y"]:
             session["data"]["evidence_expected"] = True
             session["data"].setdefault("evidence", {
                 "status": "pending",
                 "files": []
             })
+            session["state"] = BotState.ASK_EVIDENCE_UPLOAD
             return (
                 "Please upload the phishing email or screenshots now.\n"
-                "You can send multiple images or PDFs.\n"
+                "You may send images or PDFs.\n"
                 "Reply 'done' once finished."
             )
 
-        # User explicitly says they do NOT have evidence
-        if user_input in ["no", "n", "done", "uploaded", "sent"]:
+        if user_input in ["no", "n"]:
             session["data"]["evidence_expected"] = False
+            session["state"] = BotState.FINAL_CONFIRMATION
+            # summary will be generated there
+            return "Okay, proceeding without evidence."
+        
+        return "Please reply with Yes or No."
+    
+    if state == BotState.ASK_EVIDENCE_UPLOAD:
 
-        # If evidence is expected but not yet uploaded → BLOCK
-        if session["data"].get("evidence_expected") and not session["data"].get("evidence", {}).get("files"):
-            return "Please upload the evidence to continue."
+        # ----------------------------
+        # Evidence DoS protection
+        # ----------------------------
+        MAX_FILES_PER_SESSION = 5
 
-        # ⬇️ KEEP YOUR SUMMARY LOGIC EXACTLY AS IS ⬇️
-        if "complaint_summary" not in session["data"]:
-            if "sender_email" in session["fields"]:
-                session["data"]["sender_email"] = session["fields"]["sender_email"]
+        evidence = session["data"].get("evidence", {})
+        files = evidence.get("files", [])
 
-            if "date" in session["data"]:
-                session["data"]["incident_date"] = session["data"]["date"]
+        if len(files) >= MAX_FILES_PER_SESSION:
+            return (
+                "You have reached the maximum number of evidence files allowed "
+                "(5 files per complaint). Please reply 'done' to continue."
+            )
 
-            raw_summary = generate_complaint_summary(session["data"])
 
-            try:
-                enhanced_summary = enhance_summary(raw_summary)
-            except Exception:
-                enhanced_summary = raw_summary
+    # Media is handled by webhook, not text
+        if user_input in ["done", "finish"]:
+            session["data"]["evidence"]["status"] = "received"
 
-            session["data"]["raw_summary"] = raw_summary
-            session["data"]["complaint_summary"] = enhanced_summary
+            # ⬇️ KEEP YOUR SUMMARY LOGIC EXACTLY AS IS ⬇️
+            if "complaint_summary" not in session["data"]:
+                raw_summary = generate_complaint_summary(session["data"])
+                try:
+                    enhanced_summary = enhance_summary(raw_summary)
+                except Exception:
+                    enhanced_summary = raw_summary
 
-        session["state"] = BotState.FINAL_CONFIRMATION
-        return (
-            "Here is a summary of your complaint (sensitive details masked):\n\n"
-            f"{masked_summary(session['data'])}\n\n"
-            "Do you confirm that all the information is correct and "
-            "wish to submit this complaint? (Yes / No)"
-        )
+                session["data"]["raw_summary"] = raw_summary
+                session["data"]["complaint_summary"] = enhanced_summary
 
-    session["data"].pop("evidence_expected", None)
+            session["state"] = BotState.FINAL_CONFIRMATION
+            return (
+                "Here is a summary of your complaint (sensitive details masked):\n\n"
+                f"{masked_summary(session['data'])}\n\n"
+                "Do you confirm submission? (Yes / No)"
+            )
+
+        return "Please upload evidence or reply 'done' to continue."
+
 
 
     if state == BotState.FINAL_CONFIRMATION:

@@ -14,7 +14,6 @@ from translator import translate_reply
 
 app = FastAPI(title="Cybercrime FSM Bot")
 
-from fastapi import FastAPI
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 import datetime
@@ -32,7 +31,7 @@ ENV = os.getenv("ENV", "prod")
 #/chat requires HMAC
 
 #/whatsapp uses Twilio signature instead
-
+MAX_EVIDENCE_FILES_PER_SESSION = 5
 REQUEST_LOG = defaultdict(list)
 
 class IPRateLimitMiddleware(BaseHTTPMiddleware):
@@ -119,6 +118,8 @@ def root():
         "docs": "/docs"
     }
 
+# mainly for web applications
+
 '''class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         response = await call_next(request)
@@ -185,13 +186,32 @@ async def whatsapp_webhook(request: Request):
     )
 
     # 6️⃣ Evidence handling (Phase 2A)
+    # 6️⃣ Evidence handling (Phase 2A + 2B hardened)
     num_media = int(form.get("NumMedia", 0))
 
     if num_media > 0:
         session["data"].setdefault("evidence", {
-            "status": "received",
+            "status": "pending",
             "files": []
         })
+
+        existing_files = len(session["data"]["evidence"]["files"])
+
+        # 🔐 HARD DoS PROTECTION (authoritative)
+        if existing_files + num_media > MAX_EVIDENCE_FILES_PER_SESSION:
+            log_security_event(
+                "evidence_upload_limit_exceeded",
+                session=session,
+                details={
+                    "existing": existing_files,
+                    "attempted": num_media,
+                    "max_allowed": MAX_EVIDENCE_FILES_PER_SESSION
+                }
+            )
+            return Response(
+                content="Maximum evidence upload limit reached",
+                status_code=400
+            )
 
         for i in range(num_media):
             media_url = form.get(f"MediaUrl{i}")
